@@ -10,19 +10,21 @@ class MainClass
 
     public static async Task Main()
     {
+        using var shutdown = new CancellationTokenSource();
+        Console.CancelKeyPress += (_, e) => { e.Cancel = true; shutdown.Cancel(); };
         var configPath = Path.Combine(AppContext.BaseDirectory, "appsettings.json");
 
         using var client = new HttpClient(
             new HttpClientHandler { AllowAutoRedirect = false })
         {
-            Timeout = TimeSpan.FromSeconds(30)
+            Timeout = Timeout.InfiniteTimeSpan
         };
 
         Console.WriteLine($"Reading configuration from {configPath}");
 
         var targets = new Dictionary<string, TargetState>();
 
-        while (true)
+        while (!shutdown.IsCancellationRequested)
         {
             var settings = await ReadSettings(configPath);
 
@@ -64,6 +66,17 @@ class MainClass
                     }
 
                     var duration = target.Duration ?? DefaultDuration;
+                    if (target.ResponseContract is not (null or "reminders-v2"))
+                    {
+                        Console.Error.WriteLine($"Unknown response contract for {endpoint}; target is disabled until corrected.");
+                        continue;
+                    }
+                    var requestTimeout = target.RequestTimeoutSeconds ?? 30;
+                    if (!double.IsFinite(requestTimeout) || requestTimeout <= 0 || requestTimeout > 3600)
+                    {
+                        Console.Error.WriteLine($"Invalid request timeout for {endpoint}; target is disabled until corrected.");
+                        continue;
+                    }
 
                     if (!double.IsFinite(duration) ||
                         duration < 0.001 ||
@@ -76,6 +89,7 @@ class MainClass
                     }
 
                     var key = endpoint.AbsoluteUri;
+                    var reminderContract = target.ResponseContract == "reminders-v2" || JirJirak.WorkerRequest.IsReminderEndpoint(endpoint);
 
                     activeTargets.Add(key);
 
@@ -86,6 +100,8 @@ class MainClass
                             Endpoint = endpoint,
                             Token = target.Token,
                             Duration = duration,
+                            RequestTimeoutSeconds = requestTimeout,
+                            ReminderContract = reminderContract,
                             NextExecution = DateTimeOffset.UtcNow
                         };
                     }
@@ -94,10 +110,13 @@ class MainClass
                         var state = targets[key];
 
                         if (state.Duration != duration ||
-                            state.Token != target.Token)
+                            state.Token != target.Token || state.RequestTimeoutSeconds != requestTimeout ||
+                            state.ReminderContract != reminderContract)
                         {
                             state.Duration = duration;
                             state.Token = target.Token;
+                            state.RequestTimeoutSeconds = requestTimeout;
+                            state.ReminderContract = reminderContract;
                             state.NextExecution = DateTimeOffset.UtcNow;
                         }
                     }
@@ -118,13 +137,16 @@ class MainClass
                 if (now < state.NextExecution)
                     continue;
 
-                await SendRequest(client, state.Endpoint, state.Token);
+                var outcome = await JirJirak.WorkerRequest.SendAsync(client, state.Endpoint, state.Token,
+                    TimeSpan.FromSeconds(state.RequestTimeoutSeconds), state.ReminderContract, shutdown.Token);
+                Console.WriteLine($"Worker result: {outcome}. Next attempt follows the configured schedule; no immediate or parallel retry.");
 
                 state.NextExecution = DateTimeOffset.UtcNow
                     .AddMinutes(state.Duration);
             }
 
-            await Task.Delay(TimeSpan.FromSeconds(5));
+            try { await Task.Delay(TimeSpan.FromSeconds(5), shutdown.Token); }
+            catch (OperationCanceledException) when (shutdown.IsCancellationRequested) { break; }
         }
     }
 
@@ -149,45 +171,9 @@ class MainClass
             JsonException)
         {
             Console.Error.WriteLine(
-                $"Cannot read {path}. Retrying in {DefaultDuration} minutes. {ex.Message}");
+                $"Cannot read configuration ({ex.GetType().Name}). Configuration is checked again on the next scheduler tick.");
 
             return null;
-        }
-    }
-
-    private static async Task SendRequest(
-        HttpClient client,
-        Uri endpoint,
-        string? token)
-    {
-        try
-        {
-            using var request = new HttpRequestMessage(
-                HttpMethod.Get, endpoint);
-
-            if (!string.IsNullOrEmpty(token))
-                request.Headers.Add("X-Absence-Worker-Token", token);
-
-            using var response = await client.SendAsync(
-                request, HttpCompletionOption.ResponseHeadersRead);
-
-            Console.WriteLine(
-                $"{DateTimeOffset.UtcNow:O} {endpoint} returned " +
-                $"{(int)response.StatusCode} {response.StatusCode}.");
-
-            if (!response.IsSuccessStatusCode)
-            {
-                Console.Error.WriteLine(
-                    $"Request failed with status code {(int)response.StatusCode}.");
-            }
-        }
-        catch (Exception ex) when (
-            ex is HttpRequestException or
-            OperationCanceledException or
-            IOException)
-        {
-            Console.Error.WriteLine(
-                $"{DateTimeOffset.UtcNow:O} {endpoint} failed. {ex}");
         }
     }
 
@@ -197,13 +183,17 @@ class MainClass
         string? Url,
         double? Duration,
         bool Enabled,
-        string? Token);
+        string? Token,
+        double? RequestTimeoutSeconds,
+        string? ResponseContract);
 
     private sealed class TargetState
     {
         public required Uri Endpoint { get; init; }
         public string? Token { get; set; }
         public double Duration { get; set; }
+        public double RequestTimeoutSeconds { get; set; }
+        public bool ReminderContract { get; set; }
         public DateTimeOffset NextExecution { get; set; }
     }
 }

@@ -47,8 +47,40 @@
 | `duration` | فاصله اجرای درخواست بر حسب دقیقه |
 | `enabled` | فعال یا غیرفعال بودن Endpoint |
 | `token` | Token اختیاری برای احراز هویت |
+| `requestTimeoutSeconds` | Whole request deadline, including reminder JSON body; defaults to 30 seconds. |
+| `responseContract` | Use `reminders-v2` for reminder JSON monitoring at a custom path. Monitoring is automatic for `/Reminders/Remind`, `/SendExamReminders`, and `/SendCourseMeetingReminders`. |
 
 اگر `duration` مشخص نشده باشد، مقدار پیش‌فرض ۱۰ دقیقه در نظر گرفته می‌شود.
+
+The scheduler checks every five seconds and awaits each request fully. The next
+attempt is scheduled from completion plus `duration` minutes. There are no immediate
+or parallel retries inside one process. Multiple copies and server processing after
+a timeout still require endpoint-side locking and recipient tracking.
+
+For the reminder endpoint use the disabled example in
+`JirJirak/appsettings.example.json`; merge it into the private deployed configuration
+without replacing unrelated targets. The inspected local configuration is untracked,
+has all targets disabled, and does not establish what production runs. The worker
+loads the file beside its executable; it does not select a separate development or
+production settings file automatically.
+
+Reminder monitoring reads up to 64 KiB under the same request timeout. For the
+Lameie controller, logs include the lock status, eligibility, recipient, and SMS
+submission counters. For the v2 format, logs include the execution ID and batch
+counters. Unexpected bodies are identified by their media type and byte count.
+The worker checks the HTTP status and JSON fields before reporting the outcome.
+Provider acceptance and handset delivery are distinct. Ctrl+C cancels in-flight
+reads and delay.
+
+Configure the web execution budget below the verified hosting/proxy deadline, and
+that deadline below this target's request timeout. Hosting deadlines cannot be
+deduced from the worker. Unconfirmed provider capabilities must stay disabled.
+
+Run intercepted HTTP contract tests with:
+
+```powershell
+dotnet run --project tests/ReminderContractVerification
+```
 
 ## 🚀 Getting Started
 
