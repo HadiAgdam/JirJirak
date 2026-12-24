@@ -140,6 +140,7 @@ class MainClass
                 var outcome = await JirJirak.WorkerRequest.SendAsync(client, state.Endpoint, state.Token,
                     TimeSpan.FromSeconds(state.RequestTimeoutSeconds), state.ReminderContract, shutdown.Token);
                 Console.WriteLine($"Worker result: {outcome}. Next attempt follows the configured schedule; no immediate or parallel retry.");
+                Console.WriteLine();
 
                 state.NextExecution = DateTimeOffset.UtcNow
                     .AddMinutes(state.Duration);
