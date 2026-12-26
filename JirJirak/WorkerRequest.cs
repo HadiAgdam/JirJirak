@@ -20,7 +20,7 @@ public static class WorkerRequest
 
     public static async Task<WorkerRequestOutcome> SendAsync(HttpClient client, Uri endpoint, string? token,
         TimeSpan timeout, bool reminderContract, CancellationToken cancellationToken,
-        TextWriter? output = null, TextWriter? errors = null)
+        TextWriter? output = null, TextWriter? errors = null, Action<int>? receivedStatus = null)
     {
         output ??= Console.Out; errors ??= Console.Error;
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -32,21 +32,33 @@ public static class WorkerRequest
             // use the original endpoint contract and do not require this credential.
             if (!string.IsNullOrEmpty(token)) request.Headers.Add("X-Absence-Worker-Token", token);
             using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
+            receivedStatus?.Invoke((int)response.StatusCode);
             output.WriteLine($"{DateTimeOffset.UtcNow:O} {endpoint} returned {(int)response.StatusCode}.");
-            if (!reminderContract) return response.IsSuccessStatusCode ? WorkerRequestOutcome.Completed : WorkerRequestOutcome.Failed;
+
             // The same deadline covers headers AND the complete bounded JSON body.
             await using var stream = await response.Content.ReadAsStreamAsync(deadline.Token);
             using var buffer = new MemoryStream();
             var bytes = new byte[4096];
+            var truncated = false;
             while (true)
             {
                 var read = await stream.ReadAsync(bytes, deadline.Token);
                 if (read == 0) break;
-                if (buffer.Length + read > 65536) throw new JsonException("Reminder response exceeds contract size.");
+                if (buffer.Length + read > 65536)
+                {
+                    buffer.Write(bytes, 0, (int)(65536 - buffer.Length));
+                    truncated = true;
+                    break;
+                }
                 buffer.Write(bytes, 0, read);
             }
             var body = buffer.ToArray();
-            output.WriteLine($"Reminder response body metadata: mediaType={response.Content.Headers.ContentType?.MediaType ?? "(none)"}, bytes={body.Length}.");
+            var responseText = System.Text.Encoding.UTF8.GetString(body);
+            if (!string.IsNullOrEmpty(token)) responseText = responseText.Replace(token, "[redacted-token]");
+            output.WriteLine("Response body: " + responseText + (truncated ? " [truncated at 64 KiB]" : ""));
+            if (!reminderContract) return response.IsSuccessStatusCode ? WorkerRequestOutcome.Completed : WorkerRequestOutcome.Failed;
+            if (truncated) throw new JsonException("Reminder response exceeds contract size.");
+            output.WriteLine($"Response body metadata: mediaType={response.Content.Headers.ContentType?.MediaType ?? "(none)"}, bytes={body.Length}.");
             if (response.StatusCode == HttpStatusCode.OK &&
                 (body.AsSpan().SequenceEqual("ok"u8) || body.AsSpan().SequenceEqual("\"ok\""u8)))
             {
@@ -64,7 +76,6 @@ public static class WorkerRequest
                 var run = JsonSerializer.Deserialize<ReminderRunResponse>(body, JsonOptions);
                 if (run == null) throw new JsonException("Reminder run response is missing.");
 
-                output.WriteLine($"Reminder response body: {JsonSerializer.Serialize(run, JsonOptions)}");
                 if (!response.IsSuccessStatusCode || run.ProviderFailures > 0 || run.SmsFailed > 0)
                     return WorkerRequestOutcome.Failed;
 
@@ -97,7 +108,7 @@ public static class WorkerRequest
         }
         catch (JsonException)
         {
-            errors.WriteLine("Reminder response failed JSON/HTTP contract validation; HTTP success alone is not SMS success.");
+            errors.WriteLine("Endpoint response exceeded the size limit or failed JSON/HTTP contract validation; inspect the logged HTTP status and body.");
             return WorkerRequestOutcome.ProtocolFailure;
         }
         catch (Exception ex) when (ex is HttpRequestException or IOException)

@@ -1,5 +1,7 @@
 
 using System.Text.Json;
+using System.Diagnostics;
+using JirJirak;
 
 class MainClass
 {
@@ -23,6 +25,8 @@ class MainClass
         Console.WriteLine($"Reading configuration from {configPath}");
 
         var targets = new Dictionary<string, TargetState>();
+        var dashboard = new StatusConsole();
+        var displayTask = dashboard.RunAsync(shutdown.Token);
 
         while (!shutdown.IsCancellationRequested)
         {
@@ -92,6 +96,7 @@ class MainClass
                     var reminderContract = target.ResponseContract == "reminders-v2" || JirJirak.WorkerRequest.IsReminderEndpoint(endpoint);
 
                     activeTargets.Add(key);
+                    if (!targets.ContainsKey(key)) dashboard.Set(key, new ServiceStatus("Waiting", null, null, DateTimeOffset.UtcNow, duration, "Not requested yet"));
 
                     if (!targets.ContainsKey(key))
                     {
@@ -127,6 +132,7 @@ class MainClass
                              .ToList())
                 {
                     targets.Remove(key);
+                    dashboard.Remove(key);
                 }
             }
 
@@ -134,21 +140,40 @@ class MainClass
 
             foreach (var state in targets.Values.ToList())
             {
+                if (shutdown.IsCancellationRequested) break;
                 if (now < state.NextExecution)
                     continue;
 
-                var outcome = await JirJirak.WorkerRequest.SendAsync(client, state.Endpoint, state.Token,
-                    TimeSpan.FromSeconds(state.RequestTimeoutSeconds), state.ReminderContract, shutdown.Token);
-                Console.WriteLine($"Worker result: {outcome}. Next attempt follows the configured schedule; no immediate or parallel retry.");
-                Console.WriteLine();
+                var started = DateTimeOffset.UtcNow;
+                var stopwatch = Stopwatch.StartNew();
+                using var log = new EndpointLogWriter(Path.Combine(AppContext.BaseDirectory, "Logs"), state.Endpoint);
+                dashboard.Set(state.Endpoint.AbsoluteUri, new ServiceStatus("Running", started, null, null, state.Duration, "Request in progress"));
+                log.WriteLine("\n\n" + new string('=', 100));
+                log.WriteLine($"REQUEST START | {started:O}");
+                log.WriteLine($"Endpoint: {state.Endpoint}");
+                log.WriteLine($"Timeout: {state.RequestTimeoutSeconds}s");
+                log.WriteLine(new string('-', 100));
+                int? httpStatus = null;
+                var outcome = await WorkerRequest.SendAsync(client, state.Endpoint, state.Token,
+                    TimeSpan.FromSeconds(state.RequestTimeoutSeconds), state.ReminderContract, shutdown.Token, log, log, status => httpStatus = status);
+                stopwatch.Stop();
+                state.NextExecution = DateTimeOffset.UtcNow.AddMinutes(state.Duration);
+                log.WriteLine(new string('-', 100));
+                log.WriteLine($"REQUEST END | Result: {outcome}; HTTP: {httpStatus?.ToString() ?? "none"}; duration={stopwatch.Elapsed.TotalSeconds:F3}s");
+                log.WriteLine($"Next request: {state.NextExecution:O}; no immediate or parallel retry.");
+                log.WriteLine(new string('=', 100) + "\n");
+                var resultText = outcome + (httpStatus.HasValue ? $" (HTTP {httpStatus})" : "") + (log.LastError == null ? "" : "; LOG WRITE FAILED");
+                dashboard.Set(state.Endpoint.AbsoluteUri, new ServiceStatus("Waiting", started, stopwatch.Elapsed.TotalSeconds, state.NextExecution, state.Duration, resultText));
+                if (Console.IsOutputRedirected)
+                    Console.WriteLine($"{started:O} {state.Endpoint}: {resultText}; duration={stopwatch.Elapsed.TotalSeconds:F3}s; next={state.NextExecution:O}");
 
-                state.NextExecution = DateTimeOffset.UtcNow
-                    .AddMinutes(state.Duration);
             }
 
             try { await Task.Delay(TimeSpan.FromSeconds(5), shutdown.Token); }
             catch (OperationCanceledException) when (shutdown.IsCancellationRequested) { break; }
         }
+        shutdown.Cancel();
+        await displayTask;
     }
 
     private static async Task<WorkerSettings?> ReadSettings(string path)
