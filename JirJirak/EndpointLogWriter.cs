@@ -8,10 +8,9 @@ public sealed class EndpointLogWriter(string root, Uri endpoint, Func<DateTimeOf
 {
     public override Encoding Encoding => Encoding.UTF8;
     public string? LastError { get; private set; }
-    private static readonly TimeZoneInfo Iran = TimeZoneInfo.FindSystemTimeZoneById("Iran Standard Time");
     public static string LogPath(string root, Uri endpoint, DateTimeOffset instant)
     {
-        var date = TimeZoneInfo.ConvertTime(instant, Iran).DateTime;
+        var date = TimeZoneInfo.ConvertTime(instant, IranTime.Zone).DateTime;
         var calendar = new PersianCalendar();
         var project = endpoint.IdnHost;
         if (!endpoint.IsDefaultPort) project += "_port_" + endpoint.Port;
@@ -50,8 +49,9 @@ public sealed class EndpointLogWriter(string root, Uri endpoint, Func<DateTimeOf
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            if (LastError == null) Console.Error.WriteLine($"Cannot write endpoint log ({ex.GetType().Name}): {endpoint}");
+            var firstError = LastError == null;
             LastError = ex.GetType().Name;
+            if (firstError) new BestEffortTextWriter(Console.Error).WriteLine($"Cannot write endpoint log ({LastError}): {endpoint}");
         }
     }
 }

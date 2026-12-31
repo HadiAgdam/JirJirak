@@ -22,7 +22,8 @@ public static class WorkerRequest
         TimeSpan timeout, bool reminderContract, CancellationToken cancellationToken,
         TextWriter? output = null, TextWriter? errors = null, Action<int>? receivedStatus = null)
     {
-        output ??= Console.Out; errors ??= Console.Error;
+        output = new BestEffortTextWriter(output ?? Console.Out);
+        errors = new BestEffortTextWriter(errors ?? Console.Error);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(timeout);
         try

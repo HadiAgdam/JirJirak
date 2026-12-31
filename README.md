@@ -150,7 +150,14 @@ console. Bodies are limited to 64 KiB under the request deadline. Oversized resp
 log the first 64 KiB with a truncation marker. Ordinary endpoints retain their HTTP
 outcome; truncated reminder JSON reports a protocol failure.
 The configured worker token is redacted from bodies. Log directory/write failures
-are reported and do not crash the scheduler.
+are reported and do not crash the scheduler, even if the diagnostic console is also
+unavailable. Closed or unavailable console/log writers cannot change a request's
+HTTP, timeout, or cancellation outcome. File logging failures still appear as
+`LOG WRITE FAILED` in service status when the console is available.
+
+Iran time uses the host's Windows or IANA time-zone data. If both are missing or
+invalid, logging and the dashboard fall back to UTC+03:30, Iran's year-round offset
+since 2023. This fallback does not reproduce historical daylight-saving rules.
 
 The interactive console refreshes every second, showing each enabled endpoint,
 Running/Waiting state, last request start, live/last duration, interval, last result

@@ -51,6 +51,57 @@ try
     using var brokenLog = new EndpointLogWriter(blocker, endpoint, () => time);
     brokenLog.WriteLine("test");
     Check(brokenLog.LastError != null, "disk errors reported without crashing scheduler");
+    var originalError = Console.Error;
+    try
+    {
+        Console.SetError(new BrokenWriter());
+        using var unavailableLog = new EndpointLogWriter(blocker, endpoint, () => time);
+        unavailableLog.WriteLine("must survive both disk and console failure");
+        Check(unavailableLog.LastError != null, "disk failure survives an unavailable diagnostic console");
+    }
+    finally { Console.SetError(originalError); }
+
+    using var healthy = new HttpClient(new FakeHandler(HttpStatusCode.OK, "done"));
+    result = await WorkerRequest.SendAsync(healthy, endpoint, null, TimeSpan.FromSeconds(2), false,
+        default, new BrokenWriter(), new BrokenWriter());
+    Check(result == WorkerRequestOutcome.Completed, "logging failure cannot change a successful request or crash it");
+    foreach (var failure in new Exception[] { new IOException(), new UnauthorizedAccessException(),
+        new ObjectDisposedException("console"), new InvalidOperationException(), new NotSupportedException() })
+    {
+        result = await WorkerRequest.SendAsync(healthy, endpoint, null, TimeSpan.FromSeconds(2), false,
+            default, new BrokenWriter(failure), new BrokenWriter(failure));
+        Check(result == WorkerRequestOutcome.Completed, "unavailable output is isolated: " + failure.GetType().Name);
+    }
+
+    result = await WorkerRequest.SendAsync(slow, endpoint, null, TimeSpan.FromMilliseconds(20), false,
+        default, new BrokenWriter(), new BrokenWriter());
+    Check(result == WorkerRequestOutcome.TimedOut, "unavailable diagnostics preserve timeout outcome");
+    using var cancelled = new CancellationTokenSource();
+    cancelled.Cancel();
+    result = await WorkerRequest.SendAsync(slow, endpoint, null, TimeSpan.FromSeconds(2), false,
+        cancelled.Token, new BrokenWriter(), new BrokenWriter());
+    Check(result == WorkerRequestOutcome.Cancelled, "unavailable diagnostics preserve shutdown cancellation");
+
+    using var slowBody = new HttpClient(new BodyHandler(new SlowBodyStream()));
+    result = await WorkerRequest.SendAsync(slowBody, endpoint, null, TimeSpan.FromMilliseconds(20), false,
+        default, log, log);
+    Check(result == WorkerRequestOutcome.TimedOut, "deadline also bounds a stalled response body");
+    using var failedBody = new HttpClient(new BodyHandler(new FailedBodyStream()));
+    result = await WorkerRequest.SendAsync(failedBody, endpoint, null, TimeSpan.FromSeconds(2), false,
+        default, new BrokenWriter(), new BrokenWriter());
+    Check(result == WorkerRequestOutcome.Failed, "broken response stream survives unavailable diagnostics");
+    result = await WorkerRequest.SendAsync(healthy, endpoint, null, TimeSpan.FromSeconds(2), false, default, log, log);
+    Check(result == WorkerRequestOutcome.Completed, "later requests still succeed after output, timeout and transport failures");
+
+    var lookups = new List<string>();
+    var fallback = IranTime.Resolve(id => { lookups.Add(id); throw new TimeZoneNotFoundException(); });
+    Check(lookups.SequenceEqual(new[] { "Iran Standard Time", "Asia/Tehran" }) &&
+        TimeZoneInfo.ConvertTime(time, fallback).Offset == TimeSpan.FromMinutes(210),
+        "missing zone data falls back to current Iran offset after trying both identifiers");
+    var corruptFallback = IranTime.Resolve(_ => throw new InvalidTimeZoneException());
+    Check(corruptFallback.BaseUtcOffset == TimeSpan.FromMinutes(210), "corrupt zone data cannot crash logging");
+    var iana = IranTime.Resolve(id => id == "Asia/Tehran" ? fallback : throw new TimeZoneNotFoundException());
+    Check(ReferenceEquals(iana, fallback), "IANA time zone used when Windows identifier is unavailable");
 }
 finally { Directory.Delete(root, true); }
 
@@ -65,5 +116,40 @@ sealed class FakeHandler(HttpStatusCode status, string body, bool slow = false) 
     {
         if (slow) await Task.Delay(TimeSpan.FromSeconds(5), token);
         return new HttpResponseMessage(status) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
+    }
+}
+
+sealed class BrokenWriter(Exception? failure = null) : TextWriter
+{
+    public override Encoding Encoding => Encoding.UTF8;
+    public override void WriteLine(string? value) => throw failure ?? new IOException("Console pipe closed");
+}
+
+sealed class BodyHandler(Stream body) : HttpMessageHandler
+{
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token) =>
+        Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(body) });
+}
+
+class FailedBodyStream : Stream
+{
+    public override bool CanRead => true;
+    public override bool CanSeek => false;
+    public override bool CanWrite => false;
+    public override long Length => throw new NotSupportedException();
+    public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+    public override void Flush() => throw new NotSupportedException();
+    public override int Read(byte[] buffer, int offset, int count) => throw new IOException("Response connection closed");
+    public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+    public override void SetLength(long value) => throw new NotSupportedException();
+    public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+}
+
+sealed class SlowBodyStream : FailedBodyStream
+{
+    public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+        return 0;
     }
 }

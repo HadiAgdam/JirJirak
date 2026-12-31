@@ -12,6 +12,8 @@ class MainClass
 
     public static async Task Main()
     {
+        Console.SetOut(new BestEffortTextWriter(Console.Out));
+        Console.SetError(new BestEffortTextWriter(Console.Error));
         using var shutdown = new CancellationTokenSource();
         Console.CancelKeyPress += (_, e) => { e.Cancel = true; shutdown.Cancel(); };
         var configPath = Path.Combine(AppContext.BaseDirectory, "appsettings.json");
